@@ -1,6 +1,8 @@
-const MAGIC = [0x41, 0x44, 0x43, 0x31];
+const MAGIC = [0x41, 0x44, 0x43];
+const RATES_BY_TAG = { 0x31: 4000, 0x32: 2000, 0x33: 1000, 0x34: 8000 };
 const RECORD_BYTES = 32;
 export const STREAM_RATE = 4000;
+export const MAX_STREAM_RATE = 8000;
 export const SNAPSHOT_RATE = 4;
 export const CHANNEL_COUNT = 8;
 export const MV_PER_CODE = 1200 / 2 ** 23;
@@ -26,7 +28,8 @@ export class SerialDecoder {
     const view = new DataView(bytes.buffer);
     let offset = 0;
     while (offset <= bytes.length - RECORD_BYTES) {
-      if (!MAGIC.every((byte, i) => bytes[offset + i] === byte)) {
+      const rate = RATES_BY_TAG[bytes[offset + MAGIC.length]];
+      if (!rate || !MAGIC.every((byte, i) => bytes[offset + i] === byte)) {
         offset++;
         continue;
       }
@@ -37,7 +40,7 @@ export class SerialDecoder {
         const raw = (bytes[index] << 16) | (bytes[index + 1] << 8) | bytes[index + 2];
         return (raw << 8) >> 8;
       });
-      this.onFrame(samples, STREAM_RATE, sequence);
+      this.onFrame(samples, rate, sequence);
       offset += RECORD_BYTES;
     }
     this.#pending = bytes.slice(offset);

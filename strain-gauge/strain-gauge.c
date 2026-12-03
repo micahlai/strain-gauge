@@ -242,9 +242,23 @@ static bool start_adc(void)
 
 #ifdef ADC_SCOPE
 enum {
-    SCOPE_PERIOD_US = 250,
+    SCOPE_DEFAULT_RATE_KHZ = 4,
     SCOPE_RING_SIZE = 2048,
     SCOPE_BATCH = 16,
+};
+
+typedef struct {
+    uint32_t rate_khz;
+    uint16_t clock;
+    uint8_t tag;
+} scope_rate;
+
+// The default tag matches the original 4 kS/s scope stream.
+static const scope_rate scope_rates[] = {
+    {1, (CLOCK_CONFIG & ~0x1c) | (5 << 2), '3'}, // OSR 4096
+    {2, (CLOCK_CONFIG & ~0x1c) | (4 << 2), '2'}, // OSR 2048
+    {4, CLOCK_CONFIG, '1'},                     // OSR 1024
+    {8, (CLOCK_CONFIG & ~0x1c) | (2 << 2), '4'}, // OSR 512
 };
 
 // Eight signed, big-endian 24-bit values as received from the ADC.
@@ -258,22 +272,44 @@ _Static_assert(sizeof(scope_record) == 32, "Scope USB record size");
 static scope_record scope_ring[SCOPE_RING_SIZE];
 static _Atomic uint32_t scope_head;
 static _Atomic uint32_t scope_tail;
+static _Atomic uint32_t scope_requested_rate = SCOPE_DEFAULT_RATE_KHZ;
 
 static void acquire_scope(void)
 {
     uint8_t rx[FRAME_BYTES];
     uint32_t sequence = 0;
     uint32_t previous_us = 0;
+    const scope_rate *active = &scope_rates[2];
+    uint32_t last_request = active->rate_khz;
     // Drain the two entries that may have queued during the bench report.
     exchange(0, 0, rx);
     exchange(0, 0, rx);
 
     for (;;) {
-        while (gpio_get(PIN_DRDY)) {
+        uint32_t requested = atomic_load_explicit(&scope_requested_rate, memory_order_acquire);
+        if (requested != last_request) {
+            last_request = requested;
+            for (unsigned i = 0; i < sizeof(scope_rates) / sizeof(scope_rates[0]); ++i) {
+                const scope_rate *next = &scope_rates[i];
+                if (next->rate_khz == requested && next != active) {
+                    int32_t settled[CHANNELS];
+                    if (write_register(REG_CLOCK, next->clock) && capture(1, settled)) {
+                        active = next;
+                    } else {
+                        write_register(REG_CLOCK, active->clock);
+                    }
+                    previous_us = 0;
+                    break;
+                }
+            }
+        }
+        if (gpio_get(PIN_DRDY)) {
             tight_loop_contents();
+            continue;
         }
         uint32_t now = time_us_32();
-        uint32_t intervals = (now - previous_us + SCOPE_PERIOD_US / 2) / SCOPE_PERIOD_US;
+        uint32_t period_us = 1000 / active->rate_khz;
+        uint32_t intervals = (now - previous_us + period_us / 2) / period_us;
         sequence += previous_us && intervals > 1 ? intervals : 1;
         previous_us = now;
         exchange(0, 0, rx);
@@ -285,7 +321,8 @@ static void acquire_scope(void)
             continue;
         }
         scope_record *record = &scope_ring[head % SCOPE_RING_SIZE];
-        memcpy(record->magic, "ADC1", sizeof(record->magic));
+        memcpy(record->magic, "ADC", 3);
+        record->magic[3] = active->tag;
         for (unsigned i = 0; i < sizeof(record->sequence_le); ++i) {
             record->sequence_le[i] = sequence >> (8 * i);
         }
@@ -304,6 +341,10 @@ static void stream_scope(void)
             atomic_store_explicit(&scope_tail, head, memory_order_release);
             sleep_ms(1);
             continue;
+        }
+        int command = getchar_timeout_us(0);
+        if (command == '1' || command == '2' || command == '4' || command == '8') {
+            atomic_store_explicit(&scope_requested_rate, (uint32_t)(command - '0'), memory_order_release);
         }
         if (head - tail < SCOPE_BATCH) {
             sleep_us(100);

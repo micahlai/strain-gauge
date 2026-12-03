@@ -1,10 +1,10 @@
-import { SerialDecoder, CHANNEL_COUNT, STREAM_RATE, SNAPSHOT_RATE, MV_PER_CODE } from './protocol.mjs';
+import { SerialDecoder, CHANNEL_COUNT, STREAM_RATE, MAX_STREAM_RATE, SNAPSHOT_RATE, MV_PER_CODE } from './protocol.mjs';
 
 const el = id => document.getElementById(id);
 const plot = el('plot');
 const ctx = plot.getContext('2d');
 const colors = ['#72efbe', '#7cceff', '#f5cc78', '#ed9ac1', '#acb2ff', '#ffa184', '#bded7d', '#7ce4e6'];
-const capacity = STREAM_RATE * 5 + 1;
+const capacity = MAX_STREAM_RATE * 5 + 1;
 const note = el('note').textContent;
 const channels = colors.map((color, index) => {
   const button = document.createElement('button');
@@ -37,10 +37,31 @@ let port;
 let reader;
 let demoTimer;
 let dirty = true;
+let samplesPending = false;
+let viewInterval = 1000 / Number(el('view-refresh').value);
 let displayedAxis;
 let lockedAxis;
+let pendingRate;
+let rateTimer;
 
 function record(samples, rate, id) {
+  if (history.rate !== rate) {
+    history = newHistory();
+    history.rate = rate;
+    sequence = undefined;
+    if (frozen) {
+      frozen = null;
+      el('pause').textContent = 'Pause';
+    }
+    el('nominal').textContent = rate === SNAPSHOT_RATE ? '4 snapshots/s' : `${rate / 1000} kS/s per ch`;
+    el('sample-rate').disabled = rate === SNAPSHOT_RATE;
+    el('note').textContent = rate === SNAPSHOT_RATE
+      ? 'Bench firmware sends about 4 snapshots/s. Flash the scope UF2 for selectable sample rates.'
+      : note;
+    if (rate === SNAPSHOT_RATE) el('window').value = '2000';
+    if (reader && !pendingRate && rate !== SNAPSHOT_RATE) el('sample-rate').value = String(rate);
+    dirty = true;
+  }
   if (id !== undefined && sequence !== undefined) {
     const stride = (id - sequence) >>> 0;
     if (stride === 0) return;
@@ -63,17 +84,9 @@ function record(samples, rate, id) {
   sequence = id;
   const index = history.total++ % capacity;
   for (let ch = 0; ch < CHANNEL_COUNT; ch++) history.channels[ch][index] = samples[ch] * MV_PER_CODE;
-  if (history.rate !== rate) {
-    history.rate = rate;
-    el('nominal').textContent = rate === SNAPSHOT_RATE ? '4 snapshots/s' : '4 kS/s per ch';
-    el('note').textContent = rate === SNAPSHOT_RATE
-      ? 'Bench firmware sends about 4 snapshots/s. Flash the scope UF2 for continuous 4 kS/s.'
-      : note;
-    if (rate === SNAPSHOT_RATE) el('window').value = '2000';
-  }
   lastAt = performance.now();
   recent++;
-  dirty = true;
+  samplesPending = true;
 }
 
 function resetCapture() {
@@ -83,10 +96,12 @@ function resetCapture() {
   lastAt = 0;
   recent = 0;
   lost = 0;
+  samplesPending = false;
   el('rate').textContent = '—';
   el('missing').textContent = '—';
   el('nominal').textContent = '—';
   el('pause').textContent = 'Pause';
+  el('sample-rate').disabled = false;
   el('note').textContent = note;
   dirty = true;
 }
@@ -95,6 +110,37 @@ function setStatus(label, active, detail) {
   el('status').textContent = label;
   el('status').dataset.active = active;
   if (detail) el('detail').textContent = detail;
+}
+
+function clearRateRequest() {
+  clearTimeout(rateTimer);
+  pendingRate = undefined;
+  el('sample-rate').disabled = history.rate === SNAPSHOT_RATE;
+}
+
+async function requestSampleRate() {
+  const rate = Number(el('sample-rate').value);
+  if (!port?.writable || !reader || rate === history.rate) return;
+  const writer = port.writable.getWriter();
+  clearRateRequest();
+  pendingRate = rate;
+  el('sample-rate').disabled = true;
+  setStatus(`Requesting ${rate / 1000} kS/s`, true);
+  rateTimer = setTimeout(() => {
+    clearRateRequest();
+    if (history.rate) el('sample-rate').value = String(history.rate);
+    setStatus('Rate switch timed out', false);
+    el('note').textContent = 'Flash the latest scope UF2 for selectable sample rates.';
+  }, 2500);
+  try {
+    await writer.write(Uint8Array.of(0x30 + rate / 1000));
+  } catch {
+    clearRateRequest();
+    if (history.rate) el('sample-rate').value = String(history.rate);
+    setStatus('Rate switch failed', false);
+  } finally {
+    writer.releaseLock();
+  }
 }
 
 el('connect').onclick = async () => {
@@ -114,8 +160,18 @@ el('connect').onclick = async () => {
     resetCapture();
     setStatus('Waiting for board', false, 'Waiting for ADC data. If the port is busy, close the serial monitor.');
     const decoder = new SerialDecoder((samples, rate, id) => {
-      if (history.rate !== rate || el('status').textContent !== 'USB live') setStatus('USB live', true);
+      if (!pendingRate && el('status').textContent !== 'USB live' &&
+          !el('status').textContent.startsWith('Rate switch')) setStatus('USB live', true);
+      const firstFrame = !history.rate;
       record(samples, rate, id);
+      if (rate === pendingRate) {
+        clearRateRequest();
+        setStatus('USB live', true);
+      }
+      if (firstFrame && rate !== SNAPSHOT_RATE && preferredRate !== rate) {
+        el('sample-rate').value = String(preferredRate);
+        void requestSampleRate();
+      }
     }, message => setStatus('ADC error', false, message));
     reader = port.readable.getReader();
     el('connect').textContent = 'Disconnect';
@@ -132,6 +188,7 @@ el('connect').onclick = async () => {
       'Close other serial monitors, check the USB cable and reconnect.');
     if (canceled && !demoTimer) setStatus('Disconnected', false);
   } finally {
+    clearRateRequest();
     reader?.releaseLock();
     reader = undefined;
     if (port?.readable || port?.writable) await port.close().catch(() => {});
@@ -158,22 +215,39 @@ el('demo').onclick = async () => {
     return;
   }
   resetCapture();
+  startDemo();
+};
+
+let preferredRate = STREAM_RATE;
+function startDemo() {
   let next = 0;
   const start = performance.now();
+  const rate = preferredRate;
   demoTimer = setInterval(() => {
-    const target = Math.floor((performance.now() - start) * STREAM_RATE / 1000);
+    const target = Math.floor((performance.now() - start) * rate / 1000);
     next = Math.max(next, target - capacity);
     while (next < target) {
-      const t = next / STREAM_RATE;
+      const t = next / rate;
       const data = colors.map((_, i) => {
         const phase = t * Math.PI * 2 * (12 + i * 4) + i * .45;
         return (22 - i * 1.6) * Math.sin(phase) + 2 * Math.sin(phase * 3);
       });
-      record(data.map(mv => Math.round(mv / MV_PER_CODE)), STREAM_RATE, next++);
+      record(data.map(mv => Math.round(mv / MV_PER_CODE)), rate, next++);
     }
   }, 20);
   el('demo').textContent = 'Stop demo';
   setStatus('Demo running', true);
+}
+
+el('sample-rate').onchange = () => {
+  preferredRate = Number(el('sample-rate').value);
+  if (demoTimer) {
+    stopDemo();
+    resetCapture();
+    startDemo();
+  } else {
+    void requestSampleRate();
+  }
 };
 
 el('pause').onclick = () => {
@@ -182,6 +256,16 @@ el('pause').onclick = () => {
   dirty = true;
 };
 el('window').onchange = el('center').onchange = () => { dirty = true; };
+el('view-refresh').onchange = event => {
+  viewInterval = 1000 / Number(event.target.value);
+  dirty = true;
+};
+el('y-range').onchange = event => {
+  el('lock-y').checked = false;
+  el('lock-y').disabled = event.target.value !== 'auto';
+  lockedAxis = null;
+  dirty = true;
+};
 el('lock-y').onchange = event => {
   lockedAxis = event.target.checked ? displayedAxis : null;
   dirty = true;
@@ -242,7 +326,10 @@ function draw() {
     const limits = range(trace, start, buffer.total);
     return [{ trace, color: colors[i], ...limits, offset: el('center').checked ? limits.mean : 0 }];
   });
-  displayedAxis = lockedAxis ?? autoAxis(active);
+  const selectedRange = el('y-range').value;
+  displayedAxis = selectedRange === 'auto'
+    ? lockedAxis ?? autoAxis(active)
+    : { firstTick: -4, lastTick: 4, step: Number(selectedRange) / 4 };
   if (el('lock-y').checked) lockedAxis = displayedAxis;
   const { firstTick, lastTick, step } = displayedAxis;
   const top = lastTick * step;
@@ -329,11 +416,12 @@ function draw() {
   });
 }
 
-let lastPaint = 0;
+let nextPaint = 0;
 function animate(now) {
-  if (dirty && now - lastPaint >= 33) {
+  if (dirty || (!frozen && samplesPending && now + 1 >= nextPaint)) {
     dirty = false;
-    lastPaint = now;
+    if (!frozen) samplesPending = false;
+    nextPaint = now + viewInterval;
     draw();
   }
   requestAnimationFrame(animate);
