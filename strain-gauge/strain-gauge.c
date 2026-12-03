@@ -1,0 +1,269 @@
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "hardware/spi.h"
+#include "pico/stdio_usb.h"
+#include "pico/stdlib.h"
+
+// StrainGauge schematic, RP2040 GPIO numbers.
+enum {
+    PIN_CLOCK_ENABLE = 6,
+    PIN_LDO_ENABLE = 7,
+    PIN_DOUT = 12,
+    PIN_CS = 13,
+    PIN_SCLK = 14,
+    PIN_DIN = 15,
+    PIN_SYNC_RESET = 19,
+    PIN_DRDY = 21,
+};
+
+enum {
+    CHANNELS = 8,
+    WORD_BYTES = 3,
+    CRC_OFFSET = (1 + CHANNELS) * WORD_BYTES,
+    FRAME_BYTES = CRC_OFFSET + WORD_BYTES,
+    REG_ID = 0x00,
+    REG_MODE = 0x02,
+    REG_CLOCK = 0x03,
+    REG_CH0_CFG = 0x09,
+    CHANNEL_REGISTER_STRIDE = 5,
+    MODE_24BIT_TIMEOUT = 0x0110, // Clear reset flag, level DRDY, CCITT CRC.
+    CLOCK_CONFIG = 0xff8e, // All channels, external clock, internal ref, OSR 1024, HR.
+    MUX_PINS = 0,
+    MUX_TEST_POSITIVE = 2,
+    MUX_TEST_NEGATIVE = 3,
+    TEST_CODE = 1118481, // 2/15 of positive full scale at gain 1.
+    TEST_TOLERANCE = TEST_CODE / 10, // Bench tolerance, not a calibration spec.
+    SETTLE_FRAMES = 8,
+    TEST_FRAMES = 32,
+};
+
+static void init_output(uint pin, bool level)
+{
+    gpio_init(pin);
+    gpio_put(pin, level);
+    gpio_set_dir(pin, GPIO_OUT);
+}
+
+static uint16_t read_word(const uint8_t *word)
+{
+    return ((uint16_t)word[0] << 8) | word[1];
+}
+
+static uint16_t frame_crc(const uint8_t *frame)
+{
+    uint16_t crc = 0xffff;
+    for (unsigned i = 0; i < CRC_OFFSET; ++i) {
+        crc ^= (uint16_t)frame[i] << 8;
+        for (unsigned bit = 0; bit < 8; ++bit) {
+            crc = (crc << 1) ^ ((crc & 0x8000u) ? 0x1021u : 0u);
+        }
+    }
+    return crc;
+}
+
+static bool transfer(uint16_t command, uint16_t value, uint8_t rx[FRAME_BYTES])
+{
+    uint8_t tx[FRAME_BYTES] = {
+        command >> 8, command & 0xff, 0,
+        value >> 8, value & 0xff, 0,
+    };
+    gpio_put(PIN_CS, false);
+    busy_wait_us_32(1);
+    spi_write_read_blocking(spi1, tx, rx, FRAME_BYTES);
+    busy_wait_us_32(1);
+    gpio_put(PIN_CS, true);
+    busy_wait_us_32(1);
+
+    uint16_t received = read_word(rx + CRC_OFFSET);
+    uint16_t expected = frame_crc(rx);
+    if (received != expected) {
+        printf("ERROR SPI CRC got %04x expected %04x (first word %04x)\n",
+               (unsigned)received, (unsigned)expected, (unsigned)read_word(rx));
+        return false;
+    }
+    return true;
+}
+
+static bool read_register(uint8_t address, uint16_t *value)
+{
+    uint8_t rx[FRAME_BYTES];
+    // The ADC returns the response to the previous frame's command.
+    if (!transfer(0xa000u | (address << 7), 0, rx) || !transfer(0, 0, rx)) {
+        return false;
+    }
+    *value = read_word(rx);
+    return true;
+}
+
+static bool write_register(uint8_t address, uint16_t value)
+{
+    uint8_t rx[FRAME_BYTES];
+    uint16_t actual;
+    if (!transfer(0x6000u | (address << 7), value, rx) ||
+        !transfer(0, 0, rx)) {
+        return false;
+    }
+    uint16_t ack = read_word(rx);
+    if (ack != (0x4000u | (address << 7))) {
+        printf("ERROR WREG 0x%02x acknowledgement 0x%04x\n",
+               (unsigned)address, (unsigned)ack);
+        return false;
+    }
+    if (!read_register(address, &actual)) {
+        return false;
+    }
+    if (actual != value) {
+        printf("ERROR register 0x%02x read 0x%04x, wrote 0x%04x\n",
+               (unsigned)address, (unsigned)actual, (unsigned)value);
+        return false;
+    }
+    return true;
+}
+
+static bool set_input_mux(uint16_t mux)
+{
+    for (unsigned ch = 0; ch < CHANNELS; ++ch) {
+        if (!write_register(REG_CH0_CFG + ch * CHANNEL_REGISTER_STRIDE, mux)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int32_t decode_sample(const uint8_t *word)
+{
+    int32_t code = ((int32_t)word[0] << 16) | ((int32_t)word[1] << 8) | word[2];
+    return (code & 0x800000) ? code - 0x1000000 : code;
+}
+
+static bool read_conversion(uint8_t rx[FRAME_BYTES])
+{
+    absolute_time_t deadline = make_timeout_time_ms(20);
+    while (gpio_get(PIN_DRDY)) {
+        if (time_reached(deadline)) {
+            puts("ERROR DRDY timeout on GPIO21 (check ADC power and CLKIN)");
+            return false;
+        }
+        tight_loop_contents();
+    }
+
+    if (!transfer(0, 0, rx)) {
+        return false;
+    }
+    uint16_t status = read_word(rx);
+    if ((status & 0xff00u) != 0x0100u || (status & 0xffu) != 0xffu) {
+        printf("ERROR ADC conversion status 0x%04x\n", (unsigned)status);
+        return false;
+    }
+    return true;
+}
+
+static bool capture(unsigned count, int32_t average[CHANNELS])
+{
+    uint8_t rx[FRAME_BYTES];
+    int32_t sum[CHANNELS] = {0};
+
+    // Drain the two-deep FIFO after USB output or configuration, then let
+    // the digital filter settle before using the samples.
+    if (!transfer(0, 0, rx) || !transfer(0, 0, rx)) {
+        return false;
+    }
+    for (unsigned i = 0; i < SETTLE_FRAMES + count; ++i) {
+        if (!read_conversion(rx)) {
+            return false;
+        }
+        if (i >= SETTLE_FRAMES) {
+            for (unsigned ch = 0; ch < CHANNELS; ++ch) {
+                sum[ch] += decode_sample(rx + (ch + 1) * WORD_BYTES);
+            }
+        }
+    }
+    for (unsigned ch = 0; ch < CHANNELS; ++ch) {
+        average[ch] = sum[ch] / (int32_t)count;
+    }
+    return true;
+}
+
+static bool start_adc(void)
+{
+    gpio_put(PIN_SYNC_RESET, false);
+    sleep_ms(2); // Reset requires at least 2048 CLKIN cycles (250 us).
+    gpio_put(PIN_SYNC_RESET, true);
+    sleep_ms(2);
+
+    uint16_t id;
+    if (!read_register(REG_ID, &id)) {
+        return false;
+    }
+    if ((id & 0xff00u) != 0x2800u) {
+        printf("ERROR ADS131M08 ID 0x%04x (expected 0x28xx)\n", (unsigned)id);
+        return false;
+    }
+    printf("PASS SPI ID 0x%04x\n", (unsigned)id);
+    if (!write_register(REG_MODE, MODE_24BIT_TIMEOUT) ||
+        !write_register(REG_CLOCK, CLOCK_CONFIG)) {
+        return false;
+    }
+    puts("PASS register readback (gain 1, internal reference, nominal 4 kSPS)");
+
+    int32_t positive[CHANNELS];
+    int32_t negative[CHANNELS];
+    if (!set_input_mux(MUX_TEST_POSITIVE) || !capture(TEST_FRAMES, positive) ||
+        !set_input_mux(MUX_TEST_NEGATIVE) || !capture(TEST_FRAMES, negative) ||
+        !set_input_mux(MUX_PINS)) {
+        return false;
+    }
+
+    bool passed = true;
+    for (unsigned ch = 0; ch < CHANNELS; ++ch) {
+        bool in_range = positive[ch] >= TEST_CODE - TEST_TOLERANCE &&
+                        positive[ch] <= TEST_CODE + TEST_TOLERANCE &&
+                        negative[ch] >= -TEST_CODE - TEST_TOLERANCE &&
+                        negative[ch] <= -TEST_CODE + TEST_TOLERANCE;
+        printf("CH%u %s internal test  positive=%" PRId32 "  negative=%" PRId32 "\n",
+               ch, in_range ? "PASS" : "FAIL", positive[ch], negative[ch]);
+        passed = passed && in_range;
+    }
+    printf("%s ADC internal self-test\n", passed ? "PASS" : "FAIL");
+    return true; // Keep live readings available even if an analog channel failed.
+}
+
+int main(void)
+{
+    init_output(PIN_CS, true);
+    init_output(PIN_SYNC_RESET, true);
+    init_output(PIN_CLOCK_ENABLE, true);
+    init_output(PIN_LDO_ENABLE, true);
+    gpio_init(PIN_DRDY);
+    gpio_pull_up(PIN_DRDY);
+
+    uint spi_hz = spi_init(spi1, 4000000);
+    spi_set_format(spi1, 8, SPI_CPOL_0, SPI_CPHA_1, SPI_MSB_FIRST);
+    gpio_set_function(PIN_DOUT, GPIO_FUNC_SPI);
+    gpio_set_function(PIN_SCLK, GPIO_FUNC_SPI);
+    gpio_set_function(PIN_DIN, GPIO_FUNC_SPI);
+
+    stdio_init_all();
+    while (!stdio_usb_connected()) {
+        sleep_ms(20);
+    }
+
+    for (;;) {
+        printf("\nADS131M08 bench test (SPI1 mode 1, %u Hz)\n", spi_hz);
+        if (start_adc()) {
+            puts("ch0,ch1,ch2,ch3,ch4,ch5,ch6,ch7");
+            int32_t sample[CHANNELS];
+            while (capture(1, sample)) {
+                for (unsigned ch = 0; ch < CHANNELS; ++ch) {
+                    printf("%s%" PRId32, ch ? "," : "", sample[ch]);
+                }
+                putchar('\n');
+                sleep_ms(250);
+            }
+        }
+        puts("Retrying ADC in 2 seconds");
+        sleep_ms(2000);
+    }
+}
