@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#111a21">
+  <title>Strain Gauge Scope</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="scope.mjs"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><p class="device">ADS131M08 <span>/</span> 8 differential inputs</p><h1>Strain Gauge Scope</h1></div>
+      <div class="connection"><span id="status" role="status">Disconnected</span><button id="demo">Demo</button><button id="connect" class="primary">Connect USB</button></div>
+    </header>
+    <section class="instrument" aria-label="Oscilloscope">
+      <div class="toolbar">
+        <div class="controls">
+          <button id="pause" disabled>Pause</button>
+          <label for="window">Time window</label>
+          <select id="window">
+            <option value="10">10 ms</option><option value="25">25 ms</option>
+            <option value="50">50 ms</option><option value="100" selected>100 ms</option>
+            <option value="250">250 ms</option><option value="500">500 ms</option>
+            <option value="1000">1 s</option><option value="2000">2 s</option><option value="5000">5 s</option>
+          </select>
+          <label><input id="center" type="checkbox"> Center traces</label>
+          <label><input id="lock-y" type="checkbox"> Lock Y axis</label>
+        </div>
+        <div class="metrics">
+          <div><span>Stream</span><strong id="nominal">—</strong></div>
+          <div><span>Received</span><strong id="rate">—</strong></div>
+          <div><span>Missing</span><strong id="missing">—</strong></div>
+        </div>
+      </div>
+      <div class="screen">
+        <canvas id="plot" aria-label="Channel voltages over time"></canvas>
+        <div class="empty" id="empty">
+          <strong>Waiting for a signal</strong>
+          <p id="detail">Connect the board over USB or start the demo.</p>
+        </div>
+      </div>
+      <div class="channels-heading">
+        <h2>Channels</h2><div><button id="all">Show all</button><button id="none">Hide all</button></div>
+      </div>
+      <div id="channels" class="channels"></div>
+    </section>
+    <p class="footnote" id="note">Readouts show differential voltage in mV at nominal 1.2 V reference and unity gain.</p>
+  </main>
+</body>
+</html>

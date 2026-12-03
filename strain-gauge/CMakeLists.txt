@@ -56,3 +56,11 @@ target_include_directories(strain-gauge PRIVATE
 
 pico_add_extra_outputs(strain-gauge)
 
+add_executable(strain-gauge-scope strain-gauge.c)
+target_compile_definitions(strain-gauge-scope PRIVATE ADC_SCOPE=1)
+target_link_libraries(strain-gauge-scope pico_stdlib hardware_spi pico_multicore)
+pico_set_program_name(strain-gauge-scope "strain-gauge-scope")
+pico_enable_stdio_uart(strain-gauge-scope 0)
+pico_enable_stdio_usb(strain-gauge-scope 1)
+pico_add_extra_outputs(strain-gauge-scope)
+

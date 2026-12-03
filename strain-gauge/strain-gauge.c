@@ -6,6 +6,12 @@
 #include "pico/stdio_usb.h"
 #include "pico/stdlib.h"
 
+#ifdef ADC_SCOPE
+#include <stdatomic.h>
+#include <string.h>
+#include "pico/multicore.h"
+#endif
+
 // StrainGauge schematic, RP2040 GPIO numbers.
 enum {
     PIN_CLOCK_ENABLE = 6,
@@ -63,7 +69,7 @@ static uint16_t frame_crc(const uint8_t *frame)
     return crc;
 }
 
-static bool transfer(uint16_t command, uint16_t value, uint8_t rx[FRAME_BYTES])
+static void exchange(uint16_t command, uint16_t value, uint8_t rx[FRAME_BYTES])
 {
     uint8_t tx[FRAME_BYTES] = {
         command >> 8, command & 0xff, 0,
@@ -75,7 +81,11 @@ static bool transfer(uint16_t command, uint16_t value, uint8_t rx[FRAME_BYTES])
     busy_wait_us_32(1);
     gpio_put(PIN_CS, true);
     busy_wait_us_32(1);
+}
 
+static bool transfer(uint16_t command, uint16_t value, uint8_t rx[FRAME_BYTES])
+{
+    exchange(command, value, rx);
     uint16_t received = read_word(rx + CRC_OFFSET);
     uint16_t expected = frame_crc(rx);
     if (received != expected) {
@@ -230,6 +240,87 @@ static bool start_adc(void)
     return true; // Keep live readings available even if an analog channel failed.
 }
 
+#ifdef ADC_SCOPE
+enum {
+    SCOPE_PERIOD_US = 250,
+    SCOPE_RING_SIZE = 2048,
+    SCOPE_BATCH = 16,
+};
+
+// Eight signed, big-endian 24-bit values as received from the ADC.
+typedef struct {
+    uint8_t magic[4];
+    uint8_t sequence_le[4];
+    uint8_t samples[CHANNELS * WORD_BYTES];
+} scope_record;
+
+_Static_assert(sizeof(scope_record) == 32, "Scope USB record size");
+static scope_record scope_ring[SCOPE_RING_SIZE];
+static _Atomic uint32_t scope_head;
+static _Atomic uint32_t scope_tail;
+
+static void acquire_scope(void)
+{
+    uint8_t rx[FRAME_BYTES];
+    uint32_t sequence = 0;
+    uint32_t previous_us = 0;
+    // Drain the two entries that may have queued during the bench report.
+    exchange(0, 0, rx);
+    exchange(0, 0, rx);
+
+    for (;;) {
+        while (gpio_get(PIN_DRDY)) {
+            tight_loop_contents();
+        }
+        uint32_t now = time_us_32();
+        uint32_t intervals = (now - previous_us + SCOPE_PERIOD_US / 2) / SCOPE_PERIOD_US;
+        sequence += previous_us && intervals > 1 ? intervals : 1;
+        previous_us = now;
+        exchange(0, 0, rx);
+
+        uint32_t head = atomic_load_explicit(&scope_head, memory_order_relaxed);
+        uint32_t tail = atomic_load_explicit(&scope_tail, memory_order_acquire);
+        if (head - tail == SCOPE_RING_SIZE || read_word(rx) != 0x01ff ||
+            read_word(rx + CRC_OFFSET) != frame_crc(rx)) {
+            continue;
+        }
+        scope_record *record = &scope_ring[head % SCOPE_RING_SIZE];
+        memcpy(record->magic, "ADC1", sizeof(record->magic));
+        for (unsigned i = 0; i < sizeof(record->sequence_le); ++i) {
+            record->sequence_le[i] = sequence >> (8 * i);
+        }
+        memcpy(record->samples, rx + WORD_BYTES, sizeof(record->samples));
+        atomic_store_explicit(&scope_head, head + 1, memory_order_release);
+    }
+}
+
+static void stream_scope(void)
+{
+    multicore_launch_core1(acquire_scope);
+    for (;;) {
+        uint32_t tail = atomic_load_explicit(&scope_tail, memory_order_relaxed);
+        uint32_t head = atomic_load_explicit(&scope_head, memory_order_acquire);
+        if (!stdio_usb_connected()) {
+            atomic_store_explicit(&scope_tail, head, memory_order_release);
+            sleep_ms(1);
+            continue;
+        }
+        if (head - tail < SCOPE_BATCH) {
+            sleep_us(100);
+            continue;
+        }
+        // A reconnect can leave tail unaligned. Stop at the physical ring end.
+        uint32_t count = SCOPE_RING_SIZE - tail % SCOPE_RING_SIZE;
+        if (count > SCOPE_BATCH) {
+            count = SCOPE_BATCH;
+        }
+        stdio_put_string((const char *)&scope_ring[tail % SCOPE_RING_SIZE],
+                         count * sizeof(scope_record), false, false);
+        atomic_store_explicit(&scope_tail, tail + count, memory_order_release);
+    }
+}
+#endif
+
 int main(void)
 {
     init_output(PIN_CS, true);
@@ -253,6 +344,9 @@ int main(void)
     for (;;) {
         printf("\nADS131M08 bench test (SPI1 mode 1, %u Hz)\n", spi_hz);
         if (start_adc()) {
+#ifdef ADC_SCOPE
+            stream_scope();
+#else
             puts("ch0,ch1,ch2,ch3,ch4,ch5,ch6,ch7");
             int32_t sample[CHANNELS];
             while (capture(1, sample)) {
@@ -262,6 +356,7 @@ int main(void)
                 putchar('\n');
                 sleep_ms(250);
             }
+#endif
         }
         puts("Retrying ADC in 2 seconds");
         sleep_ms(2000);
