@@ -1,9 +1,10 @@
 const MAGIC = [0x41, 0x44, 0x43];
-const RATES_BY_TAG = { 0x31: 4000, 0x32: 2000, 0x33: 1000, 0x34: 8000 };
+const RATES_BY_TAG = { 0x31: 4000, 0x32: 2000, 0x33: 1000, 0x34: 8000, 0x35: 250 };
 const RECORD_BYTES = 32;
 export const STREAM_RATE = 4000;
 export const MAX_STREAM_RATE = 8000;
 export const SNAPSHOT_RATE = 4;
+export const CAN_RATE = RATES_BY_TAG[0x35];
 export const CHANNEL_COUNT = 8;
 export const MV_PER_CODE = 1200 / 2 ** 23;
 

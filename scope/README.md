@@ -44,3 +44,29 @@ history and retains peaks when several samples share a horizontal pixel.
 
 Sample values are in mV using the ADC's nominal 1.2 V internal reference and
 unity gain. The time axis uses the firmware's nominal sampling interval.
+
+## CEVTeensy CAN bench test
+
+Use an isolated two-board bench bus with CANH to CANH, CANL to CANL, and a
+common ground. With both nodes off, the two 120 Ω end terminations should
+measure roughly 60 Ω across CANH and CANL.
+
+```sh
+cmake --build strain-gauge/build --target strain-gauge-can cevteensy-can-scope
+```
+
+- Load `strain-gauge-can.uf2` on the strain-gauge board. It runs the ADC at
+  4 kS/s and sends one out of every 16 sample sets over Classical CAN, nominally
+  configured for 500 kbit/s. The firmware measures the CAN crystal before
+  configuring bus timing and checks the sender's controller in internal loopback.
+- Run `cevteensy-can-scope.elf` in CEVTeensy RAM using
+  `picotool load -v -x <file> --bus <bus> --address <address>` in BOOTSEL
+  mode. Match each device by its flash ID using `picotool info -a` first.
+  The receiver stops when power is removed or the board is reset.
+- In the browser, connect to the **receiver's** USB serial port.
+  **CEVTeensy CAN live** and **Received** near 250/s indicate that the receiver
+  has assembled complete eight-channel sample sets. **Missing** counts
+  gaps between complete sets.
+
+Crystal detection accepts 4, 20, and 40 MHz. To override detection, configure
+CMake with `CAN_TX_CLOCK_HZ` and `CAN_RX_CLOCK_HZ` in hertz.

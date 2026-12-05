@@ -64,3 +64,21 @@ pico_enable_stdio_uart(strain-gauge-scope 0)
 pico_enable_stdio_usb(strain-gauge-scope 1)
 pico_add_extra_outputs(strain-gauge-scope)
 
+set(CAN_TX_CLOCK_HZ 0 CACHE STRING "Strain-gauge CAN crystal frequency (0 detects it)")
+set(CAN_RX_CLOCK_HZ 0 CACHE STRING "CEVTeensy CAN crystal frequency (0 detects it)")
+add_executable(strain-gauge-can strain-gauge.c mcp251863.c)
+target_compile_definitions(strain-gauge-can PRIVATE ADC_SCOPE=1 ADC_CAN=1 CAN_CLOCK_HZ=${CAN_TX_CLOCK_HZ})
+target_link_libraries(strain-gauge-can pico_stdlib hardware_spi pico_multicore)
+
+add_executable(cevteensy-can-scope can_receiver.c mcp251863.c)
+target_compile_definitions(cevteensy-can-scope PRIVATE CAN_CLOCK_HZ=${CAN_RX_CLOCK_HZ})
+target_link_libraries(cevteensy-can-scope pico_stdlib hardware_spi)
+# Run the receiver test without overwriting the existing CEVTeensy application.
+pico_set_binary_type(cevteensy-can-scope no_flash)
+
+foreach(target strain-gauge-can cevteensy-can-scope)
+    pico_set_program_name(${target} "${target}")
+    pico_enable_stdio_uart(${target} 0)
+    pico_enable_stdio_usb(${target} 1)
+    pico_add_extra_outputs(${target})
+endforeach()

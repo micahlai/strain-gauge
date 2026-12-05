@@ -11,6 +11,10 @@
 #include <string.h>
 #include "pico/multicore.h"
 #endif
+#ifdef ADC_CAN
+#include "can_scope.h"
+#include "mcp251863.h"
+#endif
 
 // StrainGauge schematic, RP2040 GPIO numbers.
 enum {
@@ -333,10 +337,43 @@ static void acquire_scope(void)
 
 static void stream_scope(void)
 {
+#ifdef ADC_CAN
+    while (!can_init(false)) {
+        puts("ERROR strain-gauge CAN init failed");
+        sleep_ms(1000);
+    }
+    absolute_time_t next_report = make_timeout_time_ms(1000);
+    unsigned queued = 0;
+#endif
     multicore_launch_core1(acquire_scope);
     for (;;) {
         uint32_t tail = atomic_load_explicit(&scope_tail, memory_order_relaxed);
         uint32_t head = atomic_load_explicit(&scope_head, memory_order_acquire);
+#ifdef ADC_CAN
+        for (; tail != head; ++tail) {
+            const scope_record *record = &scope_ring[tail % SCOPE_RING_SIZE];
+            uint32_t sequence = 0;
+            for (unsigned i = 0; i < 4; ++i) sequence |= (uint32_t)record->sequence_le[i] << (8 * i);
+            if (sequence % CAN_SCOPE_DECIMATION) continue;
+            uint16_t number = sequence / CAN_SCOPE_DECIMATION;
+            for (unsigned part = 0; part < CAN_SCOPE_PARTS; ++part) {
+                uint8_t data[8] = {number & 0xff, number >> 8};
+                memcpy(data + 2, record->samples + part * 6, 6);
+                if (!can_send(CAN_SCOPE_FIRST_ID + part, data)) break;
+                queued++;
+            }
+        }
+        atomic_store_explicit(&scope_tail, tail, memory_order_release);
+        if (time_reached(next_report)) {
+            printf("CAN %lu MHz, queued %u frames, TREC 0x%08lx, BDIAG1 0x%08lx\n",
+                   (unsigned long)(can_clock_hz() / 1000000), queued,
+                   (unsigned long)can_error_counters(), (unsigned long)can_bus_diagnostics());
+            if (!queued) can_reset_tx_fifo();
+            queued = 0;
+            next_report = make_timeout_time_ms(1000);
+        }
+        sleep_us(100);
+#else
         if (!stdio_usb_connected()) {
             atomic_store_explicit(&scope_tail, head, memory_order_release);
             sleep_ms(1);
@@ -358,6 +395,7 @@ static void stream_scope(void)
         stdio_put_string((const char *)&scope_ring[tail % SCOPE_RING_SIZE],
                          count * sizeof(scope_record), false, false);
         atomic_store_explicit(&scope_tail, tail + count, memory_order_release);
+#endif
     }
 }
 #endif
@@ -378,9 +416,11 @@ int main(void)
     gpio_set_function(PIN_DIN, GPIO_FUNC_SPI);
 
     stdio_init_all();
+#ifndef ADC_CAN
     while (!stdio_usb_connected()) {
         sleep_ms(20);
     }
+#endif
 
     for (;;) {
         printf("\nADS131M08 bench test (SPI1 mode 1, %u Hz)\n", spi_hz);

@@ -1,4 +1,4 @@
-import { SerialDecoder, CHANNEL_COUNT, STREAM_RATE, MAX_STREAM_RATE, SNAPSHOT_RATE, MV_PER_CODE } from './protocol.mjs';
+import { SerialDecoder, CHANNEL_COUNT, STREAM_RATE, MAX_STREAM_RATE, SNAPSHOT_RATE, CAN_RATE, MV_PER_CODE } from './protocol.mjs';
 
 const el = id => document.getElementById(id);
 const plot = el('plot');
@@ -44,6 +44,8 @@ let lockedAxis;
 let pendingRate;
 let rateTimer;
 
+const rateSelectable = rate => rate !== SNAPSHOT_RATE && rate !== CAN_RATE;
+
 function record(samples, rate, id) {
   if (history.rate !== rate) {
     history = newHistory();
@@ -53,13 +55,19 @@ function record(samples, rate, id) {
       frozen = null;
       el('pause').textContent = 'Pause';
     }
-    el('nominal').textContent = rate === SNAPSHOT_RATE ? '4 snapshots/s' : `${rate / 1000} kS/s per ch`;
-    el('sample-rate').disabled = rate === SNAPSHOT_RATE;
-    el('note').textContent = rate === SNAPSHOT_RATE
-      ? 'Bench firmware sends about 4 snapshots/s. Flash the scope UF2 for selectable sample rates.'
-      : note;
+    el('nominal').textContent = rate === CAN_RATE ? '250 S/s per ch' :
+      rate === SNAPSHOT_RATE ? '4 snapshots/s' : `${rate / 1000} kS/s per ch`;
+    el('sample-rate').disabled = !rateSelectable(rate);
+    if (rate === CAN_RATE) {
+      el('sample-rate').value = String(CAN_RATE);
+      el('note').textContent = 'CEVTeensy CAN stream · 250 updates/s from the 4 kS/s strain-gauge ADC.';
+    } else {
+      el('note').textContent = rate === SNAPSHOT_RATE
+        ? 'Bench firmware sends about 4 snapshots/s. Flash the scope UF2 for selectable sample rates.'
+        : note;
+    }
     if (rate === SNAPSHOT_RATE) el('window').value = '2000';
-    if (reader && !pendingRate && rate !== SNAPSHOT_RATE) el('sample-rate').value = String(rate);
+    if (reader && !pendingRate && rateSelectable(rate)) el('sample-rate').value = String(rate);
     dirty = true;
   }
   if (id !== undefined && sequence !== undefined) {
@@ -102,6 +110,7 @@ function resetCapture() {
   el('nominal').textContent = '—';
   el('pause').textContent = 'Pause';
   el('sample-rate').disabled = false;
+  el('sample-rate').value = String(preferredRate);
   el('note').textContent = note;
   dirty = true;
 }
@@ -115,7 +124,7 @@ function setStatus(label, active, detail) {
 function clearRateRequest() {
   clearTimeout(rateTimer);
   pendingRate = undefined;
-  el('sample-rate').disabled = history.rate === SNAPSHOT_RATE;
+  el('sample-rate').disabled = !rateSelectable(history.rate);
 }
 
 async function requestSampleRate() {
@@ -160,15 +169,16 @@ el('connect').onclick = async () => {
     resetCapture();
     setStatus('Waiting for board', false, 'Waiting for ADC data. If the port is busy, close the serial monitor.');
     const decoder = new SerialDecoder((samples, rate, id) => {
-      if (!pendingRate && el('status').textContent !== 'USB live' &&
-          !el('status').textContent.startsWith('Rate switch')) setStatus('USB live', true);
+      const label = rate === CAN_RATE ? 'CEVTeensy CAN live' : 'USB live';
+      if (!pendingRate && el('status').textContent !== label &&
+          !el('status').textContent.startsWith('Rate switch')) setStatus(label, true);
       const firstFrame = !history.rate;
       record(samples, rate, id);
       if (rate === pendingRate) {
         clearRateRequest();
         setStatus('USB live', true);
       }
-      if (firstFrame && rate !== SNAPSHOT_RATE && preferredRate !== rate) {
+      if (firstFrame && rateSelectable(rate) && preferredRate !== rate) {
         el('sample-rate').value = String(preferredRate);
         void requestSampleRate();
       }
